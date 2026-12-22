@@ -1,0 +1,97 @@
+name: Build cross-platform packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+          - os: ubuntu-24.04
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Linux graphics libraries
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libsdl2-2.0-0 libsdl2-image-2.0-0 libsdl2-mixer-2.0-0 \
+            libsdl2-ttf-2.0-0 libgl1 libgl1-mesa-dri xvfb
+      - name: Install and test
+        shell: bash
+        run: |
+          python -m pip install -r requirements-dev.txt
+          if [[ "${{ matrix.platform }}" == "linux" ]]; then
+            xvfb-run -a python -B -m pytest tests
+          else
+            python -B -m pytest tests
+          fi
+      - name: Build Windows
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean `
+            --distpath dist --workpath build/pyinstaller `
+            packaging/pyinstaller/spider_solitaire.spec
+          Copy-Item packaging/windows_portable_README.txt `
+            dist/SpiderSolitaire/README-PORTABLE.txt
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Compress-Archive -Path dist/SpiderSolitaire `
+            -DestinationPath release/SpiderSolitaire-Windows-Portable-x64.zip
+      - name: Build macOS
+        if: matrix.platform == 'macos'
+        run: |
+          python -m PyInstaller --noconfirm --clean \
+            --distpath dist --workpath build/pyinstaller \
+            packaging/pyinstaller/spider_solitaire.spec
+          mkdir -p release
+          ditto -c -k --keepParent "dist/Spider Solitaire.app" \
+            release/SpiderSolitaire-macos.zip
+      - name: Build Linux
+        if: matrix.platform == 'linux'
+        run: |
+          python -m PyInstaller --noconfirm --clean \
+            --distpath dist --workpath build/pyinstaller \
+            packaging/pyinstaller/spider_solitaire.spec
+          mkdir -p release
+          tar -C dist -czf release/SpiderSolitaire-linux-x64.tar.gz SpiderSolitaire
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpiderSolitaire-${{ matrix.platform }}
+          path: release/*
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Android build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git zip unzip openjdk-17-jdk autoconf libtool \
+            pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev \
+            cmake libffi-dev libssl-dev automake autopoint gettext
+          python -m pip install "buildozer>=1.5,<2" "cython<3"
+      - name: Build debug APK
+        run: buildozer -v android debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpiderSolitaire-android-apk
+          path: bin/*.apk

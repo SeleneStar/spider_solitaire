@@ -161,7 +161,7 @@ def describe_action(action: dict) -> str:
     return f"第 {action['from'] + 1} 列 → 第 {action['to'] + 1} 列"
 
 
-def heuristic_score(state: State) -> int:
+def heuristic_score(state: State, profile: str = "balanced") -> int:
     """评价局面；分数越高表示越接近同花色成组与通关。"""
     columns, stock, completed = state
     if completed >= 8:
@@ -208,12 +208,24 @@ def heuristic_score(state: State) -> int:
     score += same_suit_links * 34 + rank_links * 3 + run_bonus * 2
     # 发牌要求十列都非空；牌堆未空时，空列过多反而是需要优先修补的弱点。
     score += empty_columns * (-55 if stock else 90)
-    score += min(len(stock), 50)
+    if profile == "patient":
+        # Preserve opportunities to build runs before recycling the stock.
+        # This costs more search time but avoids pruning deals that need a
+        # delayed final recycle. It rescues several hard single-suit deals.
+        score += min(len(stock), 50) * 4
+    else:
+        score += min(len(stock), 50)
     return score
 
 
 class SpiderSolver:
-    """对 SpiderGame 的当前局面进行后台可取消的自动求解。"""
+    """对 SpiderGame 的当前局面进行后台可取消的多策略自动求解。
+
+    ``balanced`` is fast and solves most ordinary positions. If its beam is
+    exhausted or times out, ``patient`` keeps more cards in reserve and uses
+    a wider beam. A timeout is only a resource limit, never a proof that the
+    deal is unsolvable.
+    """
 
     def __init__(
         self,
@@ -223,12 +235,16 @@ class SpiderSolver:
         max_nodes: int = 650_000,
         max_depth: int = 520,
         beam_width: int = 110,
+        strategies: tuple[str, ...] = ("balanced", "patient"),
     ) -> None:
         self.initial_state = encode_game(game)
         self.time_limit = max(0.2, float(time_limit))
         self.max_nodes = max(100, int(max_nodes))
         self.max_depth = max(10, int(max_depth))
         self.beam_width = max(8, int(beam_width))
+        self.strategies = tuple(strategies) or ("balanced",)
+        if any(profile not in {"balanced", "patient"} for profile in self.strategies):
+            raise ValueError("unsupported solver strategy")
 
     def solve(
         self,
@@ -240,9 +256,82 @@ class SpiderSolver:
         if initial[2] >= 8:
             return SolveResult("solved", (), 0, 0.0, "这局已经通关")
 
+        deadline = started + self.time_limit
+        total_nodes = 0
+        failures: list[str] = []
+        total_node_budget = self.max_nodes * len(self.strategies)
+
+        for index, profile in enumerate(self.strategies):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.03:
+                break
+            if index == len(self.strategies) - 1:
+                attempt_limit = remaining
+            else:
+                # Give the fast profile enough time to solve ordinary deals,
+                # but reserve the larger share for the patient profile.
+                preferred = min(18.0, max(6.0, self.time_limit * 0.5))
+                attempt_limit = min(remaining, preferred)
+            beam_width = (
+                max(self.beam_width, 140)
+                if profile == "patient"
+                else self.beam_width
+            )
+
+            def report(depth: int, nodes: int, _limit: int) -> None:
+                if progress is not None:
+                    progress(depth, total_nodes + nodes, total_node_budget)
+
+            result = self._solve_beam(
+                initial,
+                profile=profile,
+                beam_width=beam_width,
+                time_limit=attempt_limit,
+                cancel_event=cancel_event,
+                progress=report,
+            )
+            total_nodes += result.nodes
+            elapsed = time.monotonic() - started
+            if result.status == "solved":
+                strategy_name = "稳健" if profile == "balanced" else "保守预留"
+                return SolveResult(
+                    "solved", result.actions, total_nodes, elapsed,
+                    f"{result.message}（{strategy_name}策略）",
+                )
+            if result.status == "cancelled":
+                return SolveResult(
+                    "cancelled", (), total_nodes, elapsed, "已停止自动求解"
+                )
+            failures.append(f"{profile}:{result.status}")
+
+        elapsed = time.monotonic() - started
+        if "timeout" in failures:
+            message = (
+                f"在 {self.time_limit:.0f} 秒计算时限内尚未找到完整路线；"
+                "这不代表牌局无解，可以再次尝试或继续手动"
+            )
+        else:
+            message = (
+                "两种启发式策略的搜索分支都未走通，但束搜索会剪枝，"
+                "这不代表牌局无解，可以继续手动或再次尝试"
+            )
+        return SolveResult("timeout", (), total_nodes, elapsed, message)
+
+    def _solve_beam(
+        self,
+        initial: State,
+        *,
+        profile: str,
+        beam_width: int,
+        time_limit: float,
+        cancel_event: Optional[threading.Event],
+        progress: Optional[Callable[[int, int, int], None]],
+    ) -> SolveResult:
+        """Run one deterministic beam profile within its own time slice."""
+        started = time.monotonic()
         # 每项为 (启发分数, 局面, 从开局到这里的动作)。
         frontier: list[tuple[int, State, tuple[Action, ...]]] = [
-            (heuristic_score(initial), initial, ())
+            (heuristic_score(initial, profile), initial, ())
         ]
         seen: set[State] = {initial}
         nodes = 0
@@ -261,17 +350,17 @@ class SpiderSolver:
                                 "cancelled", (), nodes,
                                 time.monotonic() - started, "已停止自动求解",
                             )
-                        if time.monotonic() - started >= self.time_limit:
+                        if time.monotonic() - started >= time_limit:
                             return SolveResult(
                                 "timeout", (), nodes,
                                 time.monotonic() - started,
-                                "未能在限定时间内找到完整解法",
+                                "当前策略在时间片内未找到完整路线",
                             )
                         if nodes >= self.max_nodes:
                             return SolveResult(
-                                "timeout", (), nodes,
+                                "exhausted", (), nodes,
                                 time.monotonic() - started,
-                                "搜索规模达到上限，未能找到完整解法",
+                                "当前策略达到节点上限",
                             )
                         if (
                             progress is not None
@@ -290,7 +379,7 @@ class SpiderSolver:
                         )
                     if child in seen:
                         continue
-                    score = heuristic_score(child)
+                    score = heuristic_score(child, profile)
                     old = generated.get(child)
                     if old is None or (score, -len(new_path)) > (old[0], -len(old[1])):
                         generated[child] = (score, new_path)
@@ -298,10 +387,10 @@ class SpiderSolver:
             if not generated:
                 return SolveResult(
                     "exhausted", (), nodes, time.monotonic() - started,
-                    "搜索完了所有可达局面，但当前牌局未能通关",
+                    "当前策略的束搜索分支已全部走入死路",
                 )
             selected = heapq.nlargest(
-                self.beam_width, generated.items(),
+                beam_width, generated.items(),
                 key=lambda item: (item[1][0], -len(item[1][1])),
             )
             frontier = [
@@ -312,7 +401,7 @@ class SpiderSolver:
 
         return SolveResult(
             "timeout", (), nodes, time.monotonic() - started,
-            "搜索深度达到上限，未能找到完整解法",
+            "当前策略达到最大搜索深度",
         )
 
 

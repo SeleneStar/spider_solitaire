@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=蜘蛛纸牌
+Comment=跨平台蜘蛛纸牌
+Exec=sh -c 'cd "$(dirname "%k")" && ./spider-solitaire.sh'
+Terminal=false
+Categories=Game;CardGame;

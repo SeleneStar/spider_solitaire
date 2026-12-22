@@ -1,0 +1,13 @@
+[project]
+name = "spider-solitaire-cross-platform"
+version = "2.1.1"
+description = "Cross-platform Spider Solitaire with hints, a solver and saves"
+requires-python = ">=3.10"
+dependencies = [
+    "kivy==2.3.1",
+    "platformdirs==4.16.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

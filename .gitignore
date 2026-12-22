@@ -1,0 +1,15 @@
+.venv/
+.buildozer-venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+build/
+dist/
+release/
+bin/
+.buildozer/
+work/
+work_*/
+# Gradle wrapper distributions and partial downloads are local build tools.
+gradle-*.zip
+gradle-*.zip.*
